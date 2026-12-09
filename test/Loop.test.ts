@@ -1,5 +1,18 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Data, Deferred, Effect, Exit, Fiber, Option, Queue, Ref, Scope, Stream } from 'effect';
+import {
+	Data,
+	Deferred,
+	Effect,
+	Exit,
+	Fiber,
+	Option,
+	Predicate,
+	Queue,
+	Ref,
+	Scope,
+	Stream,
+	Tracer
+} from 'effect';
 import { Loop, Program } from 'effect-storytime';
 import { Chat, chat, Command, Message, ready } from './examples/chat.ts';
 import * as Fetch from './examples/fetch.ts';
@@ -40,6 +53,51 @@ const hang = (started: Deferred.Deferred<void>, interrupted: Deferred.Deferred<v
 const { Requested, Failed, Fetched, Dropped } = Fetch.Message.cases;
 const { Note } = Fetch.Command.cases;
 const page = { page: '1' };
+
+const recordingInto = (spans: Array<Tracer.Span>) =>
+	Tracer.make({
+		span: (options) => {
+			const span = new Tracer.NativeSpan(options);
+			spans.push(span);
+			return span;
+		}
+	});
+
+/**
+ * Makes a fetch Loop under the span `constructing`, dispatches one request through `send` with a
+ * tracer of its own, and once the reply's note ran gives a recorded span's ancestors by name and message.
+ */
+const tracedFetch = Effect.fnUntraced(function* (
+	send: (sending: Effect.Effect<void>) => Effect.Effect<void>
+) {
+	const built: Array<Tracer.Span> = [];
+	const sent: Array<Tracer.Span> = [];
+	const noted = yield* Deferred.make<void>();
+	const loop = yield* Loop.make(Fetch.fetch, {
+		init: { model: Fetch.start },
+		handler: Fetch.Command.match({
+			Fetch: ({ params }) => Effect.withSpan(Effect.succeed(Fetched.make({ params })), 'fetching'),
+			Note: () => Effect.withSpan(Deferred.done(noted, Exit.void), 'noting').pipe(Effect.asVoid)
+		})
+	}).pipe(Effect.withSpan('constructing'), Effect.withTracer(recordingInto(built)));
+	yield* send(loop.dispatch(Requested.make({ params: page }))).pipe(
+		Effect.withTracer(recordingInto(sent))
+	);
+	yield* Deferred.await(noted);
+	const byId = new Map([...built, ...sent].map((span) => [span.spanId, span]));
+	const ancestry = (span: Tracer.Span): ReadonlyArray<string> =>
+		Option.match(
+			Option.flatMap(span.parent, (parent) => Option.fromUndefinedOr(byId.get(parent.spanId))),
+			{
+				onNone: () => [],
+				onSome: (parent) => [
+					[parent.name, parent.attributes.get('message')].filter(Predicate.isString).join(' '),
+					...ancestry(parent)
+				]
+			}
+		);
+	return (name: string) => sent.filter((span) => span.name === name).flatMap(ancestry);
+});
 const fetching = Fetch.Command.cases.Fetch.make({ params: page });
 
 /**
@@ -911,6 +969,28 @@ describe('Loop.run', () => {
 				})
 			});
 			expect(spans).toEqual(['Loop.run']);
+		})
+	);
+
+	it.effect(
+		'runs the commands a message starts under its span, within the span it was sent from',
+		() =>
+			Effect.gen(function* () {
+				const traced = yield* tracedFetch(Effect.withSpan('asking'));
+				expect(['fetching', 'noting'].map(traced)).toEqual([
+					['Loop.message Requested', 'asking'],
+					['Loop.message Fetched', 'Loop.message Requested', 'asking']
+				]);
+			})
+	);
+
+	it.effect('roots the span of a message sent without one, whatever span made the Loop', () =>
+		Effect.gen(function* () {
+			const traced = yield* tracedFetch((sending) => sending);
+			expect(['fetching', 'noting'].map(traced)).toEqual([
+				['Loop.message Requested'],
+				['Loop.message Fetched', 'Loop.message Requested']
+			]);
 		})
 	);
 });

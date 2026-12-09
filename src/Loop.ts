@@ -12,11 +12,13 @@ import {
 	Effect,
 	Fiber,
 	FiberMap,
+	identity,
 	Option,
 	Queue,
 	Scope,
 	Stream,
-	SubscriptionRef
+	SubscriptionRef,
+	Tracer
 } from 'effect';
 import { stringifier } from './internal/canonical.ts';
 import { enforce } from './internal/invariants.ts';
@@ -104,8 +106,22 @@ export interface Loop<Model, Message, E> {
 	readonly join: Effect.Effect<void, E>;
 }
 
+/** The tracer and `Loop.message` span a message was sent under; its transition and commands run under them. */
+interface Trace {
+	readonly tracer: Tracer.Tracer;
+	readonly parent: Tracer.Span;
+}
+
+type Within = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+
+const under =
+	({ tracer, parent }: Trace): Within =>
+	(effect) =>
+		Effect.withParentSpan(effect, parent).pipe(Effect.withTracer(tracer));
+
 interface Delivery<Message, E> {
 	readonly message: Message;
+	readonly trace: Trace;
 	readonly applied: Deferred.Deferred<void, E>;
 	/** Whether its sender still runs: always for `dispatch`, for a command while it is not cancelled or replaced. */
 	readonly live: Effect.Effect<boolean>;
@@ -173,8 +189,15 @@ export const make = Effect.fnUntraced(function* <
 	const sender = (live: Effect.Effect<boolean>) =>
 		Effect.fnUntraced(function* (message: Message) {
 			const applied = yield* Deferred.make<void, E>();
-			const open = yield* Queue.offer(deliveries, { message, applied, live });
-			return yield* open ? Deferred.await(applied) : Effect.interrupt;
+			return yield* Effect.useSpan(
+				'Loop.message',
+				{ attributes: { message: message._tag } },
+				Effect.fnUntraced(function* (parent) {
+					const trace = { tracer: yield* Effect.tracer, parent };
+					const open = yield* Queue.offer(deliveries, { message, trace, applied, live });
+					return yield* open ? Deferred.await(applied) : Effect.interrupt;
+				})
+			);
 		});
 
 	const run = (work: Work<Message, E, R>, key: string): Effect.Effect<void, E, R> =>
@@ -190,30 +213,36 @@ export const make = Effect.fnUntraced(function* <
 				: Effect.flatMap(work, (message) => (message === undefined ? Effect.void : send(message)));
 		});
 
-	const enact = Effect.fnUntraced(function* ({
-		next,
-		work
-	}: Committed<Model, Message, Command, E, R>) {
+	const enact = Effect.fnUntraced(function* (
+		{ next, work }: Committed<Model, Message, Command, E, R>,
+		within: Within
+	) {
 		yield* SubscriptionRef.set(model, next.model);
 		// The new commands start before the cancelled ones stop, so the map empties only once the
 		// process is idle, even when a reply cancels its own command. A key both cancelled and
 		// started is replaced by its new fiber.
-		for (const [key, output] of work) yield* FiberMap.run(fibers, key, run(output, key));
+		for (const [key, output] of work) yield* FiberMap.run(fibers, key, within(run(output, key)));
 		for (const command of next.cancels ?? []) {
 			const key = keyOf(command);
 			if (!work.has(key)) yield* FiberMap.remove(fibers, key);
 		}
 	}, Effect.provideContext(context));
 
-	const deliver = Effect.fnUntraced(function* ({ message, applied, live }: Delivery<Message, E>) {
+	const deliver = Effect.fnUntraced(function* ({
+		message,
+		trace,
+		applied,
+		live
+	}: Delivery<Message, E>) {
 		const exit = yield* Effect.exit(
 			transaction(
 				Effect.flatMap(SubscriptionRef.get(model), (current) =>
 					commit(program.update(current, message))
 				)
 			).pipe(
+				under(trace),
 				Effect.provideContext(context),
-				Effect.flatMap(enact),
+				Effect.flatMap((committed) => enact(committed, under(trace))),
 				Effect.when(live),
 				Effect.asVoid
 			)
@@ -221,7 +250,7 @@ export const make = Effect.fnUntraced(function* <
 		yield* Deferred.done(applied, exit);
 	});
 
-	yield* enact(first);
+	yield* enact(first, identity);
 	yield* Scope.provide(
 		Effect.acquireRelease(
 			Effect.forkDetach(Stream.runForEach(Stream.fromQueue(deliveries), deliver)),
